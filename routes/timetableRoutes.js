@@ -3862,6 +3862,66 @@ router.get("/schedule", async (req, res) => {
   }
 });
 
+// PERMANENT SAVE & LOCK SCHEDULE ENDPOINT (Guarantees schedule remains identical across logouts/restarts)
+router.post("/schedule/save", async (req, res) => {
+  try {
+    const { department = "CSE", academicYear = "2026-2027", semesterType = "Odd", classes, isLocked = true } = req.body;
+    if (!classes || !Array.isArray(classes) || classes.length === 0) {
+      return res.status(400).json({ error: "No class schedule data provided to save." });
+    }
+
+    let schedule = await findScheduleWithFallback(department, academicYear, semesterType);
+    if (!schedule) {
+      schedule = new TimetableSchedule({
+        department,
+        academicYear,
+        semesterType,
+        classes,
+        isLocked: true
+      });
+    } else {
+      schedule.classes = classes;
+      schedule.isLocked = isLocked;
+    }
+
+    // Always rebuild facultySchedules so staff routines are 100% matched to this saved schedule
+    schedule.facultySchedules = await buildFacultySchedules(schedule, department);
+    schedule.markModified("classes");
+    schedule.markModified("facultySchedules");
+    await schedule.save();
+
+    // Auto-archive as a permanent, timestamped snapshot in TimetableHistory
+    try {
+      const dtStr = new Date().toLocaleDateString("en-IN", {
+        day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"
+      });
+      const histCount = await TimetableHistory.countDocuments({ department, academicYear, semesterType });
+      await TimetableHistory.create({
+        department,
+        academicYear,
+        semesterType,
+        versionName: `Saved Official Timetable ${histCount + 1} (${dtStr})`,
+        classes: classes,
+        isLocked: true,
+        generatedAt: new Date()
+      });
+    } catch (histErr) {
+      console.warn("Could not archive to history:", histErr.message);
+    }
+
+    const scheduleObj = schedule.toObject();
+    scheduleObj.facultySchedules = schedule.facultySchedules;
+
+    res.json({
+      success: true,
+      message: "Timetable schedule permanently saved & locked in database! Safe across logouts.",
+      schedule: scheduleObj
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Explicit Auto-Fill Free Slots Endpoint
 router.post("/schedule/fill-free", async (req, res) => {
   try {
