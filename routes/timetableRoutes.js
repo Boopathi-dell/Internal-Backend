@@ -3240,7 +3240,10 @@ const sanitizeExcessSubjectHours = async (schedule, department) => {
         }
       });
 
-      const maxBlocksAllowed = allocItem.parsedPattern?.blocks?.length || 1;
+      const hours = getAllocHours(allocItem);
+      const isLab = isPhysicalLab(allocItem);
+      const parsed = allocItem.parsedPattern || parseSlotPattern(allocItem.slotPattern, hours, allocItem.isTraining, allocItem.type, isLab);
+      const maxBlocksAllowed = parsed?.blocks?.length || Math.max(1, Math.floor(hours / 2));
       if (placedDays.length > maxBlocksAllowed) {
         placedDays.sort((d1, d2) => {
           if (d1.hasPinned !== d2.hasPinned) return d2.hasPinned ? 1 : -1;
@@ -3831,20 +3834,11 @@ const healScheduleFreeSlots = async (schedule, department) => {
   return modified;
 };
 
-// GET saved timetable schedule (automatically prunes any excess hours and rebuilds faculty schedules)
+// GET saved timetable schedule (read-only: preserves saved schedule exactly as stored)
 router.get("/schedule", async (req, res) => {
   try {
     const { department = "CSE", academicYear = "2026-2027", semesterType = "Odd" } = req.query;
     let schedule = await findScheduleWithFallback(department, academicYear, semesterType);
-    if (schedule && !schedule.isLocked) {
-      const sanitized = await sanitizeExcessSubjectHours(schedule, department);
-      if (sanitized) {
-        schedule.facultySchedules = await buildFacultySchedules(schedule, department);
-        schedule.markModified("classes");
-        schedule.markModified("facultySchedules");
-        await schedule.save();
-      }
-    }
     if (!schedule) return res.json(null);
 
     // Ensure facultySchedules is always populated in response
@@ -4191,9 +4185,7 @@ router.post("/history/restore/:id", async (req, res) => {
       semesterType: histDoc.semesterType
     });
 
-    if (currentActive && currentActive.isLocked) {
-      return res.status(400).json({ error: "Cannot restore while current timetable is LOCKED! Please unlock first." });
-    }
+    // Allow restoring anytime from history - auto-unlocks upon restore so user can inspect and re-lock
 
     // Auto-archive the current active one before restoring
     if (currentActive && currentActive.classes && currentActive.classes.length > 0) {
