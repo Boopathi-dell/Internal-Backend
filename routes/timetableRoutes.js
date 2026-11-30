@@ -159,7 +159,7 @@ const isPhysicalLab = (item) => {
   if (isLibraryItem(item) || isSeminarItem(item)) return false;
   const text = `${item.subjectCode || item.code || ""} ${item.subjectName || item.name || ""} ${item.shortName || ""} ${item.type || ""}`.toLowerCase();
   if (text.includes("cds") || text.includes("aptitude") || text.includes("career") || text.includes("placement") ||
-      text.includes("soft skill") || text.includes("counsel") || text.includes("mentor")) {
+    text.includes("soft skill") || text.includes("counsel") || text.includes("mentor")) {
     return false;
   }
   if (isBlockType(item.type)) return true;
@@ -1078,7 +1078,7 @@ async function unassignFacultyEverywhere(facultyName, department = "CSE") {
     updatedClasses = sDoc.classes;
     updatedFacultySchedules = facultySchedules;
   }
- return { allocations: updatedAllocations, classes: updatedClasses, facultySchedules: updatedFacultySchedules };
+  return { allocations: updatedAllocations, classes: updatedClasses, facultySchedules: updatedFacultySchedules };
 }
 // DELETE a staff member (with full cascade delete across allocations & schedule)
 router.delete("/staff/:id", async (req, res) => {
@@ -1358,15 +1358,15 @@ const getCandidateBlocksForDuration = (dur, isLab = false, includeExtendedRescue
     // P5-P6 (01:45 - 03:35) Afternoon Session 1 (after lunch)
     const base = isLab
       ? [
-          { name: "Afternoon (5-6)", periods: [5, 6] },
-          { name: "Morning (3-4)", periods: [3, 4] },
-          { name: "Morning (1-2)", periods: [1, 2] }
-        ]
+        { name: "Afternoon (5-6)", periods: [5, 6] },
+        { name: "Morning (3-4)", periods: [3, 4] },
+        { name: "Morning (1-2)", periods: [1, 2] }
+      ]
       : [
-          { name: "Morning (1-2)", periods: [1, 2] },
-          { name: "Morning (3-4)", periods: [3, 4] },
-          { name: "Afternoon (5-6)", periods: [5, 6] }
-        ];
+        { name: "Morning (1-2)", periods: [1, 2] },
+        { name: "Morning (3-4)", periods: [3, 4] },
+        { name: "Afternoon (5-6)", periods: [5, 6] }
+      ];
     if (includeExtendedRescue) {
       base.push({ name: "Afternoon (6-7)", periods: [6, 7] });
     }
@@ -2540,6 +2540,7 @@ router.post("/generate", async (req, res) => {
       getFacultyDailyHours,
       getPlacedCountInClass,
       canSubjectTakeMoreHoursInClass,
+      canFacultyTakeMoreHours,
       canAllFacsTakeMoreHours,
       hasLabOnDay,
       hasAdjacentFacultyHour,
@@ -3946,13 +3947,13 @@ router.put("/schedule/cell", async (req, res) => {
       doc.markModified("facultySchedules");
       await doc.save();
 
-      return res.json({ 
-        success: true, 
-        schedule: doc, 
-        facultySchedules, 
-        message: updatedCount > 1 
+      return res.json({
+        success: true,
+        schedule: doc,
+        facultySchedules,
+        message: updatedCount > 1
           ? `Updated ${updatedCount} continuous periods successfully! Locked & Saved to database.`
-          : `Slot [Period ${period}] updated successfully! Locked & Saved to database.` 
+          : `Slot [Period ${period}] updated successfully! Locked & Saved to database.`
       });
     }
     res.status(400).json({ error: "Period slot not found" });
