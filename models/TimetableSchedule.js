@@ -37,6 +37,7 @@ const timetableScheduleSchema = new mongoose.Schema({
   facultySchedules: { type: mongoose.Schema.Types.Mixed, default: {} },
   periodTimings: { type: Object, default: {} },
   isLocked: { type: Boolean, default: false },
+  lockedYears: { type: [String], default: [] },
   lockedBy: { type: String, default: "" },
   lockedAt: { type: Date },
   generatedAt: { type: Date, default: Date.now }

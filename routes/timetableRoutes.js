@@ -2361,6 +2361,8 @@ const createGridSolver = ({ classGrid, classKeys, classGroups, facultyMaxWorkloa
 // 4. CLASH-FREE TIMETABLE GENERATION ALGORITHM
 // ==========================================
 
+const normalizeYearTag = (y) => String(y || "").replace(/\s*Year\s*/i, "").trim().toUpperCase();
+
 router.post("/generate", async (req, res) => {
   try {
     const {
@@ -2369,7 +2371,8 @@ router.post("/generate", async (req, res) => {
       semesterType = "Odd",
       allocations = [],
       classAdvisors: inputClassAdvisors,
-      timings: inputTimings
+      timings: inputTimings,
+      lockedYears: inputLockedYears
     } = req.body;
 
     let classAdvisors = inputClassAdvisors;
@@ -2397,12 +2400,16 @@ router.post("/generate", async (req, res) => {
     }
 
     // Check if current timetable is LOCKED (Finalized)
-    const existingSchedule = await TimetableSchedule.findOne({ department, academicYear, semesterType });
+    const existingSchedule = await findScheduleWithFallback(department, academicYear, semesterType);
     if (existingSchedule && existingSchedule.isLocked) {
       return res.status(400).json({
         error: "Timetable is LOCKED (Finalized)! Please unlock it in the Admin Panel before generating a new schedule."
       });
     }
+
+    const effectiveLockedYears = Array.isArray(inputLockedYears)
+      ? [...new Set(inputLockedYears.map(normalizeYearTag).filter(Boolean))]
+      : [...new Set((existingSchedule?.lockedYears || []).map(normalizeYearTag).filter(Boolean))];
 
     // Auto-Archive existing schedule into TimetableHistory before overwriting!
     if (existingSchedule && existingSchedule.classes && existingSchedule.classes.length > 0) {
@@ -2495,9 +2502,37 @@ router.post("/generate", async (req, res) => {
       classGroups[classKey].allocations.push(item);
     });
 
-    const classKeys = Object.keys(classGroups);
+    // Include any locked classes from existingSchedule even if their allocations weren't passed, so they stay preserved & busy
+    const existingClsMap = {};
+    (existingSchedule?.classes || []).forEach(c => {
+      if (c && c.classKey) existingClsMap[c.classKey] = c;
+    });
 
-    // 2. Initialize Class Slots and Faculty Global Busy Matrix
+    const lockedYearSet = new Set(effectiveLockedYears.map(normalizeYearTag));
+    (existingSchedule?.classes || []).forEach(oldCls => {
+      if (!oldCls || !oldCls.classKey) return;
+      if (lockedYearSet.has(normalizeYearTag(oldCls.year)) && !classGroups[oldCls.classKey]) {
+        classGroups[oldCls.classKey] = {
+          classKey: oldCls.classKey,
+          year: oldCls.year,
+          section: oldCls.section || "A",
+          semester: oldCls.semester,
+          allocations: []
+        };
+      }
+    });
+
+    const classKeys = Object.keys(classGroups);
+    const lockedClassKeys = classKeys.filter(ck => lockedYearSet.has(normalizeYearTag(classGroups[ck]?.year)) && existingClsMap[ck]);
+    const activeClassKeys = classKeys.filter(ck => !lockedClassKeys.includes(ck));
+
+    if (activeClassKeys.length === 0) {
+      return res.status(400).json({
+        error: "All years are currently LOCKED! Please unlock at least one year (e.g. III Year) before regenerating."
+      });
+    }
+
+    // 2. Initialize Class Slots and Preserve Locked Years' Exact Slots
     const classGrid = {};
     classKeys.forEach(ck => {
       classGrid[ck] = {};
@@ -2509,14 +2544,50 @@ router.post("/generate", async (req, res) => {
       });
     });
 
-    // Total allocated hours per faculty across all allocations (preserves explicit 0)
+    lockedClassKeys.forEach(ck => {
+      const oldCls = existingClsMap[ck];
+      DAYS.forEach(day => {
+        (oldCls.days?.[day] || []).forEach((oldSlot, idx) => {
+          const p = oldSlot?.period || (idx + 1);
+          if (p >= 1 && p <= 7 && oldSlot) {
+            const plain = oldSlot.toObject ? oldSlot.toObject() : { ...oldSlot };
+            classGrid[ck][day][p] = {
+              ...plain,
+              period: p,
+              time: plain.time || timings[p] || DEFAULT_TIMINGS[p],
+              originalIsPinned: Boolean(plain.isPinned),
+              isPinned: true,
+              _lockedYearFreeze: true
+            };
+          }
+        });
+      });
+    });
+
+    // Total allocated hours per faculty: exact locked-year scheduled hours + unlocked-year allocated hours
     const facultyMaxWorkloadMap = {};
-    allocations.forEach(a => {
-      const h = getAllocHours(a);
-      getSlotFacultyList(a).forEach(f => {
-        const existingKey = Object.keys(facultyMaxWorkloadMap).find(k => isSameFacultyName(k, f));
-        const targetKey = existingKey || f;
-        facultyMaxWorkloadMap[targetKey] = (facultyMaxWorkloadMap[targetKey] || 0) + h;
+    const addFacultyCapHours = (fac, hrs) => {
+      if (!fac || fac === "-" || !hrs) return;
+      const existingKey = Object.keys(facultyMaxWorkloadMap).find(k => isSameFacultyName(k, fac));
+      const targetKey = existingKey || fac;
+      facultyMaxWorkloadMap[targetKey] = (facultyMaxWorkloadMap[targetKey] || 0) + hrs;
+    };
+
+    lockedClassKeys.forEach(ck => {
+      DAYS.forEach(day => {
+        PERIODS.forEach(p => {
+          const slot = classGrid[ck]?.[day]?.[p];
+          if (slot && !isFreeSlot(slot)) {
+            getSlotFacultyList(slot).forEach(f => addFacultyCapHours(f, 1));
+          }
+        });
+      });
+    });
+
+    activeClassKeys.forEach(ck => {
+      (classGroups[ck]?.allocations || []).forEach(a => {
+        const h = getAllocHours(a);
+        getSlotFacultyList(a).forEach(f => addFacultyCapHours(f, h));
       });
     });
 
@@ -2557,11 +2628,11 @@ router.post("/generate", async (req, res) => {
     const unplacedLabs = [];
     const unplacedTheory = [];
 
-    // --- STEP 0.0: PRE-LOCKED / PINNED INSTITUTIONAL SLOTS ---
+    // --- STEP 0.0: PRE-LOCKED / PINNED INSTITUTIONAL SLOTS (Unlocked Years Only) ---
     if (existingSchedule && existingSchedule.classes) {
       existingSchedule.classes.forEach(oldCls => {
         const ck = oldCls.classKey;
-        if (!classGrid[ck]) return;
+        if (!activeClassKeys.includes(ck) || !classGrid[ck]) return;
         DAYS.forEach(day => {
           (oldCls.days?.[day] || []).forEach(oldSlot => {
             if (oldSlot && oldSlot.isPinned && oldSlot.period) {
@@ -2594,8 +2665,8 @@ router.post("/generate", async (req, res) => {
       });
     }
 
-    // 2. Process Fixed Slots from Allocations
-    classKeys.forEach(ck => {
+    // 2. Process Fixed Slots from Allocations (Unlocked Years Only)
+    activeClassKeys.forEach(ck => {
       const clsAllocations = classGroups[ck].allocations || [];
       clsAllocations.forEach(alloc => {
         const slotsToFix = Array.isArray(alloc.fixedSlots) ? alloc.fixedSlots : [];
@@ -2626,8 +2697,8 @@ router.post("/generate", async (req, res) => {
       });
     });
 
-    // --- STEP 0: CLASS ADVISOR SUBJECT ON MONDAY PERIOD 1 ---
-    classKeys.forEach(ck => {
+    // --- STEP 0: CLASS ADVISOR SUBJECT ON MONDAY PERIOD 1 (Unlocked Years Only) ---
+    activeClassKeys.forEach(ck => {
       const advisor = classAdvisors && classAdvisors[ck];
       if (!advisor) return;
       if (!isFacultyFree(advisor, "Monday", 1) || checkSeniorAdmin(advisor)) return;
@@ -2657,10 +2728,10 @@ router.post("/generate", async (req, res) => {
       }
     });
 
-    // Precompute parsed block chunks for every continuous / lab allocation
+    // Precompute parsed block chunks for every continuous / lab allocation (Unlocked Years Only)
     const wave1LabTasks = [];
     const wave2ContinuousTasks = [];
-    classKeys.forEach(ck => {
+    activeClassKeys.forEach(ck => {
       classGroups[ck].allocations.forEach(item => {
         const hours = getAllocHours(item);
         const isLab = isLabLikeBlock(item);
@@ -2724,10 +2795,10 @@ router.post("/generate", async (req, res) => {
       }
     });
 
-    // --- STEP B: PLACE THEORY, SEMINAR, LIBRARY, & CUSTOM SUBJECTS ---
+    // --- STEP B: PLACE THEORY, SEMINAR, LIBRARY, & CUSTOM SUBJECTS (Unlocked Years Only) ---
     // Phase 1 preserves strict faculty rest breaks & balanced distribution;
     // Phase 2 relaxes daily fatigue cap for remaining hours when workload > 15h/wk before Step C.
-    classKeys.forEach(ck => {
+    activeClassKeys.forEach(ck => {
       const classTheory = [];
 
       // Count ONLY non-Senior-Admin pure core theory subjects so HOD/ASP don't shrink P1 slots and starve Period 1
@@ -2890,8 +2961,8 @@ router.post("/generate", async (req, res) => {
       }
     });
 
-    // --- GUARANTEE PASS: Ensure Period 1 has a Core Theory Subject on all 5 days ---
-    classKeys.forEach(ck => {
+    // --- GUARANTEE PASS: Ensure Period 1 has a Core Theory Subject on all 5 days (Unlocked Years Only) ---
+    activeClassKeys.forEach(ck => {
       DAYS.forEach(day => {
         if (classGrid[ck][day][1] !== null) return;
         const theoryCandidates = classGroups[ck].allocations
@@ -2920,11 +2991,11 @@ router.post("/generate", async (req, res) => {
       });
     });
 
-    // --- STEP C: TIERED ZERO-WASTED-FREE SOLVER (DIRECT + 1-SWAP + 2-HOP SWAP + CROSS-CLASS LIBERATION) ---
-    runTieredDeficitSolver(classKeys);
+    // --- STEP C: TIERED ZERO-WASTED-FREE SOLVER (Unlocked Years Only; respects locked years' facultyBusy & workload) ---
+    runTieredDeficitSolver(activeClassKeys);
 
-    // --- ZERO-FREE GUARANTEE: Fill any truly unallocated spare slots with valid curriculum hours ---
-    classKeys.forEach(ck => {
+    // --- ZERO-FREE GUARANTEE: Fill any truly unallocated spare slots with valid curriculum hours (Unlocked Years Only) ---
+    activeClassKeys.forEach(ck => {
       const clsAllocations = classGroups[ck].allocations || [];
       const classAdvisor = classAdvisors?.[ck] || "";
       DAYS.forEach(day => {
@@ -2948,8 +3019,8 @@ router.post("/generate", async (req, res) => {
       });
     });
 
-    // Post-Step-C accurate diagnostics across every section
-    const classSummary = classKeys.map(ck => {
+    // Post-Step-C accurate diagnostics across every section (evaluate unlocked classes)
+    const classSummary = activeClassKeys.map(ck => {
       const allocs = classGroups[ck].allocations || [];
       let allocatedHours = 0;
       let placedHours = 0;
@@ -2991,12 +3062,21 @@ router.post("/generate", async (req, res) => {
       return { classKey: ck, allocatedHours, placedHours, freeHours, unplacedSubjects };
     });
 
-    // 4. Format Output for Frontend & Database
+    // 4. Format Output for Frontend & Database (strip temporary lock-freeze flags from preserved years)
     const finalClasses = classKeys.map(ck => {
       const grp = classGroups[ck];
       const daysObj = {};
       DAYS.forEach(day => {
-        daysObj[day] = PERIODS.map(p => classGrid[ck][day][p]);
+        daysObj[day] = PERIODS.map(p => {
+          const slot = classGrid[ck][day][p];
+          if (slot && slot._lockedYearFreeze) {
+            const restored = { ...slot, isPinned: Boolean(slot.originalIsPinned) };
+            delete restored._lockedYearFreeze;
+            delete restored.originalIsPinned;
+            return restored;
+          }
+          return slot;
+        });
       });
       return {
         classKey: ck,
@@ -3007,7 +3087,7 @@ router.post("/generate", async (req, res) => {
       };
     });
 
-    // 5. Generate Faculty Schedule Views (Each faculty's weekly clash-free routine)
+    // 5. Generate Faculty Schedule Views (Each faculty's weekly clash-free routine across ALL locked + unlocked years)
     const facultySchedules = {};
     allStaffMembers.forEach(s => {
       facultySchedules[s.name] = {
@@ -3100,10 +3180,21 @@ router.post("/generate", async (req, res) => {
       });
     });
 
-    // 6. Save or update generated timetable in MongoDB
+    // 6. Save or update generated timetable in MongoDB (preserve lockedYears setting)
+    const regeneratedYears = [...new Set(activeClassKeys.map(ck => normalizeYearTag(classGroups[ck]?.year)))];
     await TimetableSchedule.findOneAndUpdate(
       { department, academicYear, semesterType },
-      { department, academicYear, semesterType, classes: finalClasses, periodTimings: timings, isLocked: false, generatedAt: new Date() },
+      {
+        department,
+        academicYear,
+        semesterType,
+        classes: finalClasses,
+        facultySchedules,
+        periodTimings: timings,
+        isLocked: false,
+        lockedYears: effectiveLockedYears,
+        generatedAt: new Date()
+      },
       { upsert: true, new: true }
     );
 
@@ -3114,10 +3205,14 @@ router.post("/generate", async (req, res) => {
       semesterType,
       classes: finalClasses,
       facultySchedules,
+      lockedYears: effectiveLockedYears,
+      regeneratedYears,
       unplacedLabs,
       unplacedTheory,
       classSummary,
-      message: "Clash-Free Timetable Generated Successfully!"
+      message: lockedClassKeys.length > 0
+        ? `Regenerated ${regeneratedYears.join(", ")} Year clash-free! (Kept ${effectiveLockedYears.join(", ")} Year locked & untouched)`
+        : "Clash-Free Timetable Generated Successfully!"
     });
   } catch (err) {
     console.error("Timetable Generation Error:", err);
@@ -3225,7 +3320,10 @@ const sanitizeExcessSubjectHours = async (schedule, department) => {
   const allAllocations = allocDoc?.allocations || [];
   let modified = false;
 
+  const lockedYearSet = new Set((schedule.lockedYears || []).map(normalizeYearTag));
+
   schedule.classes.forEach(cls => {
+    if (lockedYearSet.has(normalizeYearTag(cls.year))) return;
     const classAllocs = allAllocations.filter(a => matchesClassAllocation(a, cls));
 
     // 1. PRUNE DUPLICATE LAB / TRAINING BLOCKS (Each continuous lab/training subject can only occur on 1 day per week!)
@@ -3431,9 +3529,12 @@ const healScheduleFreeSlots = async (schedule, department) => {
   });
 
   let modified = false;
+  const lockedYearSet = new Set((schedule.lockedYears || []).map(normalizeYearTag));
+  const isYearLocked = (yr) => lockedYearSet.has(normalizeYearTag(yr));
 
-  // Clean any legacy "TUT" or "MENTOR" placeholder slots to clean "Free"
+  // Clean any legacy "TUT" or "MENTOR" placeholder slots to clean "Free" (unlocked years only)
   schedule.classes.forEach(cls => {
+    if (isYearLocked(cls.year)) return;
     DAYS.forEach(day => {
       const slots = cls.days?.[day] || [];
       slots.forEach((s, idx) => {
@@ -3485,6 +3586,7 @@ const healScheduleFreeSlots = async (schedule, department) => {
 
   // --- PASS 0: CONSOLIDATE SPLIT BLOCKS (Repair any unlocked Lab OR Training scattered across single days back into continuous blocks) ---
   schedule.classes.forEach(cls => {
+    if (isYearLocked(cls.year)) return;
     const classAllocs = allAllocations.filter(a => matchesClassAllocation(a, cls));
     const multiAllocs = classAllocs.filter(a => isContinuousBlockSubject(a) && getAllocHours(a) >= 2);
 
@@ -3725,6 +3827,7 @@ const healScheduleFreeSlots = async (schedule, department) => {
   schedule.classes.forEach(cls => {
     const ck = cls.classKey || `${cls.year}-${cls.section || "A"}`;
     classKeys.push(ck);
+    const clsLocked = isYearLocked(cls.year);
     classGrid[ck] = {};
     const matchedAllocs = syncedAllocs.filter(a => matchesClassAllocation(a, cls));
     matchedAllocs.forEach(a => {
@@ -3745,14 +3848,22 @@ const healScheduleFreeSlots = async (schedule, department) => {
       PERIODS.forEach(p => { classGrid[ck][day][p] = null; });
       (cls.days?.[day] || []).forEach((s, idx) => {
         const p = s?.period || (idx + 1);
-        if (p >= 1 && p <= 7 && s && !isFreeSlot(s)) {
-          classGrid[ck][day][p] = { ...(s.toObject ? s.toObject() : s), period: p };
+        if (p >= 1 && p <= 7 && s && (clsLocked || !isFreeSlot(s))) {
+          const obj = { ...(s.toObject ? s.toObject() : s), period: p };
+          if (clsLocked) {
+            obj.originalIsPinned = Boolean(obj.isPinned);
+            obj.isPinned = true;
+            obj._lockedYearFreeze = true;
+          }
+          classGrid[ck][day][p] = obj;
         }
       });
     });
   });
 
-  if (classKeys.length > 0 && syncedAllocs.length > 0) {
+  const unlockedClassKeys = classKeys.filter(ck => !isYearLocked(classGroups[ck]?.year));
+
+  if (unlockedClassKeys.length > 0 && syncedAllocs.length > 0) {
     const facultyMaxWorkloadMap = {};
     syncedAllocs.forEach(a => {
       const h = getAllocHours(a);
@@ -3774,14 +3885,15 @@ const healScheduleFreeSlots = async (schedule, department) => {
     });
 
     // 1. Recover any completely missing OR partially damaged Lab & Training blocks as contiguous sessions
-    solver.repairContinuousAllocations(classKeys);
+    solver.repairContinuousAllocations(unlockedClassKeys);
 
     // 2. Run the multi-tiered solver (strict -> relaxFatigue -> 2-hop & cross-class liberation -> zero-free)
-    solver.runTieredDeficitSolver(classKeys);
+    solver.runTieredDeficitSolver(unlockedClassKeys);
   }
 
   // 3. Flush grid back to schedule.classes (explicit LIB/SEM quota fallback for leftover empty slots)
   schedule.classes.forEach(cls => {
+    if (isYearLocked(cls.year)) return;
     const ck = cls.classKey || `${cls.year}-${cls.section || "A"}`;
     const clsAllocs = classGroups[ck]?.allocations || [];
 
@@ -3969,6 +4081,10 @@ router.put("/schedule/cell", async (req, res) => {
 
     const cls = doc.classes.find(c => c.classKey === classKey);
     if (!cls || !cls.days || !cls.days[day]) return res.status(404).json({ error: "Class or Day not found" });
+
+    if ((doc.lockedYears || []).some(ly => normalizeYearTag(ly) === normalizeYearTag(cls.year))) {
+      return res.status(400).json({ error: `${cls.year} Year is LOCKED! Please unlock ${cls.year} Year before editing its slots.` });
+    }
 
     // Determine target periods to update (supports single period or multiple periods e.g. 3-period block for CDS/Lab)
     const targetPeriods = (Array.isArray(periods) && periods.length > 0)
@@ -4201,7 +4317,7 @@ router.post("/schedule/sync-faculty", async (req, res) => {
 // 5. LOCK & VERSION HISTORY ROUTES
 // ==========================================
 
-// LOCK or UNLOCK Timetable Schedule
+// LOCK or UNLOCK Timetable Schedule (Full Schedule Lock)
 router.put("/lock", async (req, res) => {
   try {
     const { department = "CSE", academicYear = "2026-2027", semesterType = "Odd", isLocked, lockedBy } = req.body;
@@ -4215,7 +4331,54 @@ router.put("/lock", async (req, res) => {
       { new: true }
     );
     if (!doc) return res.status(404).json({ error: "Timetable schedule not found to lock." });
-    res.json({ success: true, isLocked: doc.isLocked, doc, message: doc.isLocked ? "Timetable Locked (Finalized) Successfully! 🔒" : "Timetable Unlocked! 🔓" });
+    res.json({ success: true, isLocked: doc.isLocked, lockedYears: doc.lockedYears || [], doc, message: doc.isLocked ? "Timetable Locked (Finalized) Successfully! 🔒" : "Timetable Unlocked! 🔓" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// YEAR-WISE LOCK / UNLOCK (Locks e.g. II & IV Year so only unlocked III Year regenerates)
+router.put("/lock-years", async (req, res) => {
+  try {
+    const { department = "CSE", academicYear = "2026-2027", semesterType = "Odd", lockedYears, year, locked } = req.body;
+    let doc = await findScheduleWithFallback(department, academicYear, semesterType);
+    if (!doc) return res.status(404).json({ error: "Timetable schedule not found to lock year." });
+
+    const allScheduleYears = [...new Set((doc.classes || []).map(c => normalizeYearTag(c.year)).filter(Boolean))];
+    let nextLockedYears = [];
+
+    if (Array.isArray(lockedYears)) {
+      nextLockedYears = [...new Set(lockedYears.map(normalizeYearTag).filter(Boolean))];
+    } else if (year) {
+      const yTag = normalizeYearTag(year);
+      // If schedule was globally finalized (`isLocked: true`) and user unlocks one year, keep all OTHER years locked automatically!
+      const baseSet = doc.isLocked
+        ? new Set(allScheduleYears)
+        : new Set((doc.lockedYears || []).map(normalizeYearTag).filter(Boolean));
+      if (locked) baseSet.add(yTag);
+      else baseSet.delete(yTag);
+      nextLockedYears = [...baseSet];
+    } else {
+      return res.status(400).json({ error: "Provide lockedYears array or year + locked flag." });
+    }
+
+    doc.lockedYears = nextLockedYears;
+    // Automatically clear global master lock when unlocking a specific year so partial generation can run
+    if (doc.isLocked && (locked === false || nextLockedYears.length < allScheduleYears.length)) {
+      doc.isLocked = false;
+    }
+    doc.markModified("lockedYears");
+    await doc.save();
+
+    res.json({
+      success: true,
+      isLocked: doc.isLocked,
+      lockedYears: doc.lockedYears,
+      doc,
+      message: year
+        ? `${normalizeYearTag(year)} Year ${locked ? "LOCKED 🔒 (Protected from regeneration)" : "UNLOCKED 🔓 (Ready to regenerate)"}!`
+        : `Updated locked years: ${nextLockedYears.length > 0 ? nextLockedYears.join(", ") : "None"}`
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
